@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Pilot tests</title>
+<style>body{font:15px/1.5 system-ui;margin:24px;max-width:1000px}.bad{color:#b00020;font-weight:600}td,th{padding:3px 10px;text-align:left}pre{white-space:pre-wrap}</style></head>
+<body><h1>Engine, solver and level tests</h1><p>This page shows solutions. Keep it away from both models.</p><p id="sum">Running…</p><pre id="log"></pre><table id="lv"></table>
+<script src="../src/engine.js"></script><script src="../src/solver.js"></script><script src="../src/levels.js"></script><script src="../src/protocol.js"></script>
+<script>
+const E = Engine, results = [];
+const L = rows => E.parseLevel(rows);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function check(name, ok) { results.push({ name, ok: !!ok }); }
+// Runs moves with no limit and compares the final board with the expected rows.
+function board(name, rows, moves, expected, outcome) {
+  const r = E.run(L(rows), moves, 999);
+  check(name, same(r.state, L(expected).state) && (!outcome || r.outcome === outcome));
+}
+const rules = rows => { const l = L(rows); return E.readRules(l.state, l.w, l.h).list; };
+
+board('walk and edge block', ['B=1', 'b..'], 'LR', ['B=1', '.b.']);
+check('blocked moves cost a step', E.run(L(['B=1', 'b..']), 'LLL', 999).steps === 3);
+board('push chain moves together', ['B=1R=3', 'brr...'], 'R', ['B=1R=3', '.brr..']);
+board('push chain stops at edge', ['B=1R=3', '...brr'], 'R', ['B=1R=3', '...brr']);
+board('push chain stops at STOP', ['B=1R=3W=4', 'brw......'], 'R', ['B=1R=3W=4', 'brw......']);
+board('objects without rules overlap freely', ['B=1..', 'br...'], 'RR', ['B=1..', '.rb..']);
+board('adjacent YOU+STOP things move together', ['W=1&4', 'ww...'], 'R', ['W=1&4', '.ww..']);
+board('PUSH wins over STOP on one object', ['B=1R=3&4', 'br......'], 'R', ['B=1R=3&4', '.br.....']);
+check('sentences read across and down', same(rules(['B=1', '=..', '4..']), ['BABA IS STOP', 'BABA IS YOU']));
+check('AND on both sides', same(rules(['B&R=1&4']), ['BABA IS STOP', 'BABA IS YOU', 'ROCK IS STOP', 'ROCK IS YOU']));
+check('words do not read backwards', same(rules(['1=B']), []));
+check('chained IS reads each IS separately', same(rules(['B=R=3']), ['BABA IS ROCK', 'ROCK IS PUSH']));
+board('pushing a word breaks its rule', ['B=1W=4', '......', '.b....', '.F=2..', '......'], 'RD', ['B=1W=4', '......', '......', '.Fb2..', '..=...']);
+check('breaking BABA IS YOU ends the attempt', (() => { const r = E.run(L(['.b.', 'B=1', '...']), 'DRR', 999); return r.outcome === 'nothing is YOU' && r.steps === 1; })());
+check('a rule made on a move counts for victory on that move', (() => { const r = E.run(L(['B=1.....', '..F.....', '..=.....', 'b2..bf..']), 'R', 999); return r.outcome === 'won' && r.steps === 1; })());
+board('transform', ['B=1....', 'bR.=F..', '......r'], 'R', ['B=1....', '.bR=F..', '......f']);
+board('X IS X blocks transforming', ['B=1.R=R', 'bR.=F..', '......r'], 'R', ['B=1.R=R', '.bR=F..', '......r']);
+board('two transforms swap at once', ['B=1R=F', 'bF.=R.', '....rf'], 'R', ['B=1R=F', '.bF=R.', '....fr']);
+{ const l = L(['B=1.....', 'bR.=F&K.', '.......r']), r = E.run(l, 'R', 999);
+  check('two targets make one of each', E.toGrid(l, r.state).includes('flag+key')); }
+board('SINK clears the cell', ['B=1R=3A=5', 'bra......'], 'R', ['B=1R=3A=5', '.b.......']);
+board('words sink too', ['B=1A=5', 'bKa...'], 'R', ['B=1A=5', '.b....']);
+check('YOU sinking ends the attempt', E.run(L(['B=1A=5', 'ba....']), 'R', 999).outcome === 'nothing is YOU');
+board('MELT dies on HOT, HOT stays', ['B=1R=3&8L=7', 'brl........'], 'R', ['B=1R=3&8L=7', '.bl........']);
+check('DEFEAT destroys YOU', E.run(L(['B=1S=6', 'bs....']), 'R', 999).outcome === 'nothing is YOU');
+check('DEFEAT beats WIN in one cell', E.run(L(['B=1F=2&6', 'bf......']), 'R', 999).outcome === 'nothing is YOU');
+board('OPEN enters a STOP+SHUT cell, both vanish', ['B=1K=3&9D=4&0', 'bkd..........'], 'R', ['B=1K=3&9D=4&0', '.b...........']);
+board('non-OPEN is still blocked by SHUT+STOP', ['B=1D=4&0', 'bd......'], 'R', ['B=1D=4&0', 'bd......']);
+check('one object that is YOU and WIN wins', E.run(L(['B=1&2', 'b....']), 'R', 999).outcome === 'won');
+check('extra moves after a win are ignored', (() => { const r = E.run(L(['B=1F=2', 'b.f...']), 'RRLLL', 999); return r.outcome === 'won' && r.steps === 2; })());
+check('win on the last allowed step counts', E.run(L(['B=1F=2', 'b.f...']), 'RR', 2).outcome === 'won');
+check('limit stops the run', (() => { const r = E.run(L(['B=1F=2', 'b..f..']), 'RRR', 2); return r.outcome === 'step limit' && r.steps === 2; })());
+
+const len = (rows, o) => { const r = Solver.solve(L(rows), o); return r.length || r.status; };
+check('solver: straight line is 3', len(['B=1F=2', 'b..f..']) === 3);
+check('solver: detour round a wall is 4', len(['B=1W=4F=2', 'bwf......', '.........']) === 4);
+check('solver: sealed flag is unsolvable', len(['B=1W=4F=2', 'bwf......']) === 'unsolvable');
+const sealed = ['B=1F=2...', 'b........', '.W=4.wwww', '.....wf.w', '.....wwww', '.........'];
+check('solver: solves by breaking a rule', typeof len(sealed) === 'number');
+check('solver: frozen rules make that unsolvable', len(sealed, { freezeRules: true }) === 'unsolvable');
+
+// ---- Rehearsal with made-up replies, checked against hand calculations ----
+const R10 = 'R'.repeat(10), Lx = n => 'L'.repeat(n);
+const lane = { skill: 'Mock', best: 10, rows: ['B=1F=2.......', 'b.........f..'] };
+const P = Protocol.create([lane, lane, lane, lane, lane, lane]);
+{ // The worked example in the plan: 12 failed + 15 winning = 27 steps, 2 attempts, 37.0%.
+  const r = P.newRun('x'), s = P.newRun('y');
+  P.record(r, ['L1: ' + Lx(12), 'L2: ' + R10, 'L3: ' + Lx(40), 'L4: ' + Lx(40), 'L5: ' + R10 + 'LLL'].join('\n'));
+  check('failed blocked moves are charged', P.status(r, 0).steps === 12 && !P.status(r, 0).done);
+  check('trailing moves after a win are free', P.status(r, 4).steps === 10 && P.status(r, 4).won);
+  const p2 = P.prompt(r);
+  check('retry prompt asks only for unsolved levels', p2.includes('each of: L1, L3, L4.') && p2.includes('Attempts left: 2.') && !p2.includes('READING THE GRID'));
+  P.record(r, ['L1: ' + Lx(5) + R10, 'L3: ' + R10, 'L4: L' + R10].join('\n'));
+  const a = P.status(r, 0);
+  check('plan example: 27 moves, 2 attempts', a.won && a.steps === 27 && a.attempts === 2);
+  check('win on the last allowed step counts', P.status(r, 2).won && P.status(r, 2).steps === 50);
+  check('one step too many closes the level unsolved', P.status(r, 3).done && !P.status(r, 3).won && P.status(r, 3).steps === 50 && P.status(r, 3).attempts === 2);
+  check('batch 2 follows batch 1', P.currentBatch(r) === 2 && P.prompt(r).includes('NEW LEVELS'));
+  // Second model: wins L1 in 10, L2 on a second try in 20, and never solves L3 to L5.
+  P.record(s, ['L1: ' + R10, 'L2: ' + Lx(10), 'L3: RRX', 'L4: RR', 'L4: LL'].join('\n'));
+  check('malformed, duplicate and missing cost an attempt and no steps', [2, 3, 4].every(i => P.status(s, i).attempts === 1 && P.status(s, i).steps === 0) && ['malformed', 'duplicate', 'missing'].every((o, n) => P.status(s, n + 2).last.outcome === o));
+  P.record(s, 'L2: ' + R10); P.record(s, 'nothing useful');
+  check('three bad answers close a level', P.status(s, 2).done && P.status(s, 2).attempts === 3 && P.currentBatch(s) === 2);
+  const m = P.summary([r, s]);
+  check('scoreboard: shared wins are L1 and L2', same(m.shared, [0, 1]) && m.sharedBest === 20);
+  check('scoreboard: first model', m.per[0].solved === 4 && m.per[0].first === 2 && m.per[0].optimal === 2 && m.per[0].sharedSteps === 37 && Math.abs(m.per[0].efficiency - (1000 / 27 + 100) / 2) < 1e-9 && m.per[0].attempts === 1.6);
+  check('scoreboard: second model', m.per[1].solved === 2 && m.per[1].first === 1 && m.per[1].optimal === 1 && m.per[1].sharedSteps === 30 && m.per[1].efficiency === 75 && m.per[1].attempts === 2.4);
+  check('scoreboard counts finished levels only', m.per[0].finished === 5 && m.per[1].finished === 5);
+  check('CSV has a header and one row per attempt', P.csv([r, s]).split('\r\n').length === 1 + r.attempts.length + s.attempts.length);
+  const before = JSON.stringify(s.attempts); P.record(s, 'L6: L'); P.undo(s);
+  check('undo removes exactly one reply and is counted', JSON.stringify(s.attempts) === before && s.corrections === 1);
+}
+{ const none = P.summary([P.newRun('x'), P.newRun('y')]); check('no shared wins gives unavailable, not zero', none.per[0].sharedSteps === null && none.per[0].efficiency === null); }
+{ const g = P.parseReply('Here you go:\n```\n- **L1:** r r, u\nL2 : DD\n```', [0, 1]); check('formatting around valid moves is tolerated', g.answers[0].moves === 'RRU' && g.answers[1].moves === 'DD'); }
+{ const real = Protocol.create(LEVELS), t = real.prompt(real.newRun('x'));
+  check('first prompt holds the rules and exactly five levels', t.startsWith(Protocol.RULES) && /\nL5\n/.test(t) && !/\nL6\n/.test(t));
+  check('prompt leaks no skill names, limits or solutions', !/Navigation|Breaking|Making|Transforming|Combining|Avoiding|shortest/i.test(t));
+  check('real set is 20 levels in 4 batches', LEVELS.length === 20 && real.batches === 4); }
+const table = document.getElementById('lv');
+table.innerHTML = '<tr><th>Level</th><th>Skill</th><th>Shortest</th><th>States</th><th>Seconds</th><th>Without rule changes</th><th>Solution</th></tr>';
+const info = LEVELS.map(() => ({})), jobs = [];
+LEVELS.forEach((lv, i) => { for (const mode of ['full', 'frozen']) jobs.push({ i, mode, rows: lv.rows, opts: { freezeRules: mode === 'frozen', maxStates: 4000000 } }); });
+const total = jobs.length; let finished = 0;
+function show() {
+  const failed = results.filter(r => !r.ok), done = finished === total;
+  document.getElementById('sum').textContent = (done ? 'DONE: ' : 'Running (' + finished + '/' + total + ' searches): ') + (results.length - failed.length) + ' of ' + results.length + ' checks passed';
+  document.getElementById('sum').className = failed.length ? 'bad' : '';
+  document.getElementById('log').textContent = failed.map(r => 'FAILED: ' + r.name).join('\n');
+}
+function grade(i) {
+  const lv = LEVELS[i], id = 'L' + (i + 1), { full: r, frozen: f } = info[i];
+  const replay = r.path ? E.run(L(lv.rows), r.path, r.length) : {};
+  check(id + ' solved and replayed', replay.outcome === 'won' && replay.steps === r.length);
+  check(id + ' is 5 to 30 moves', r.length >= 5 && r.length <= 30);
+  check(id + ' stored shortest matches', lv.best === r.length);
+  if (/Breaking|Making|Transforming|Combining/.test(lv.skill)) check(id + ' needs a rule change', f.status === 'unsolvable');
+  if (lv.skill === 'Navigation') check(id + ' needs no rule change', f.length === r.length);
+  table.insertAdjacentHTML('beforeend', '<tr><td>' + [id, lv.skill, r.length || r.status, r.states, r.ms / 1000, (f.length || f.status) + ' (' + f.states + ')', r.path || ''].join('</td><td>') + '</td></tr>');
+}
+function work() {
+  const job = jobs.shift(); if (!job) return;
+  const w = new Worker('../src/worker.js');
+  const end = r => { w.terminate(); info[job.i][job.mode] = r; finished++; if (info[job.i].full && info[job.i].frozen) grade(job.i); show(); work(); };
+  w.onmessage = e => end(e.data);
+  w.onerror = e => end({ status: 'error ' + e.message });
+  w.postMessage({ rows: job.rows, opts: job.opts });
+}
+show();
+for (let n = 0; n < 4; n++) work();
+</script></body></html>
