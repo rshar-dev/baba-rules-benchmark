@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Verify pilot results</title>
+<style>:root{color-scheme:light dark}body{font:15px/1.5 system-ui;margin:24px;max-width:1000px}.bad{color:#c0392b;font-weight:600}table{border-collapse:collapse;margin:12px 0 24px}td,th{padding:4px 12px;text-align:left;border-bottom:1px solid #8885}</style></head>
+<body><h1>Verify pilot results</h1>
+<p>Replays every submitted move in <a href="pilot-results.csv">pilot-results.csv</a> through the engine and recalculates every number.</p>
+<p id="sum">Running...</p><ul id="errors"></ul><table id="main"></table><p id="stats"></p><table id="levels"></table>
+<script src="../src/engine.js"></script><script src="../src/levels.js"></script><script src="../src/protocol.js"></script>
+<script>
+const P = Protocol.create(LEVELS), $ = id => document.getElementById(id);
+const text = t => { const d = document.createElement('div'); d.textContent = t; return d.innerHTML; };
+const table = rows => rows.map((r, i) => '<tr>' + r.map(c => (i ? '<td>' : '<th>') + text(c)).join('') + '</tr>').join('');
+
+function parseCsv(s) {
+  const rows = [[]]; let cell = '', quoted = false;
+  s = s.replace(/^\ufeff/, '').trimEnd();
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quoted) { if (c !== '"') cell += c; else if (s[i + 1] === '"') { cell += '"'; i++; } else quoted = false; }
+    else if (c === '"') quoted = true;
+    else if (c === ',') { rows[rows.length - 1].push(cell); cell = ''; }
+    else if (c === '\n') { rows[rows.length - 1].push(cell); cell = ''; rows.push([]); }
+    else if (c !== '\r') cell += c;
+  }
+  rows[rows.length - 1].push(cell);
+  const [head, ...body] = rows;
+  return body.map(r => Object.fromEntries(head.map((h, i) => [h, r[i]])));
+}
+
+(async () => {
+  const rows = parseCsv(await (await fetch('pilot-results.csv')).text()), errors = [], runs = [];
+  for (const [n, row] of rows.entries()) {
+    let run = runs.find(r => r.name === row.model);
+    if (!run) runs.push(run = P.newRun(row.model));
+    const i = Number(row.level.slice(1)) - 1, s = P.status(run, i), bad = m => errors.push(`Row ${n + 2} (${row.model} ${row.level}): ${m}`);
+    if (row.fingerprint !== P.fingerprint) bad('different level set');
+    if (s.done) bad('attempt after the level was closed');
+    const a = P.parseReply(row.level + ': ' + row.submitted_moves, [i]).answers[0];
+    const r = a.problem ? { steps: 0, outcome: row.outcome } : Engine.run(P.parsed[i], a.moves, P.cap(i) - s.steps);
+    const expect = { attempt: s.attempts + 1, executed_moves: a.problem ? '' : a.moves.slice(0, r.steps), steps: r.steps, cumulative_steps: s.steps + r.steps, outcome: r.outcome, shortest: LEVELS[i].best, skill: LEVELS[i].skill };
+    for (const k in expect) if (String(expect[k]) !== row[k]) bad(`${k} is ${row[k]}, replay gives ${expect[k]}`);
+    run.attempts.push({ level: i, steps: r.steps, outcome: r.outcome });
+  }
+  for (const r of runs) LEVELS.forEach((_, i) => { if (!P.status(r, i).done) errors.push(`${r.name} did not finish L${i + 1}`); });
+  $('sum').textContent = errors.length ? errors.length + ' problems found' : `VERIFIED: all ${rows.length} attempts replay exactly as recorded`;
+  $('sum').className = errors.length ? 'bad' : '';
+  $('errors').innerHTML = errors.map(e => '<li>' + text(e)).join('');
+
+  const s = P.summary(runs), st = runs.map(r => LEVELS.map((_, i) => P.status(r, i)));
+  $('main').innerHTML = table([['Measure', ...runs.map(r => r.name)],
+    ['Levels solved', ...s.per.map(p => `${p.solved} / ${p.finished}`)],
+    ['First-attempt wins', ...s.per.map(p => `${p.first} / ${p.finished}`)],
+    ['Wins in the shortest possible steps', ...s.per.map(p => `${p.optimal} / ${p.finished}`)],
+    [`Total steps on ${s.shared.length} shared wins (shortest ${s.sharedBest})`, ...s.per.map(p => p.sharedSteps)],
+    ['Mean efficiency on shared wins', ...s.per.map(p => p.efficiency.toFixed(1) + '%')],
+    ['Mean attempts', ...s.per.map(p => p.attempts.toFixed(2))]]);
+  // Paired comparison: levels are the unit. Positive means the second model used more steps.
+  const d = s.shared.map(i => st[1][i].steps - st[0][i].steps), a = d.filter(x => x > 0).length, b = d.filter(x => x < 0).length;
+  let p = 0, c = 1; for (let k = 0; k <= Math.min(a, b); k++) { p += c; c = c * (a + b - k) / (k + 1); }
+  p = Math.min(1, 2 * p / 2 ** (a + b));
+  let seed = 1; const rand = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const means = Array.from({ length: 10000 }, () => d.reduce(t => t + d[Math.floor(rand() * d.length)], 0) / d.length).sort((x, y) => x - y);
+  $('stats').textContent = `${runs[0].name} used fewer steps on ${a} levels, ${runs[1].name} on ${b}, equal on ${d.length - a - b}. Sign test p = ${p.toFixed(2)}. Mean difference ${(d.reduce((x, y) => x + y, 0) / d.length).toFixed(2)} steps per level, 95% bootstrap interval ${means[249].toFixed(2)} to ${means[9749].toFixed(2)}.`;
+  $('levels').innerHTML = table([['Level', 'Skill', 'Shortest', ...runs.map(r => r.name)], ...LEVELS.map((l, i) => ['L' + (i + 1), l.skill, l.best, ...st.map(x => x[i].won ? x[i].steps + (x[i].attempts > 1 ? ` (${x[i].attempts} attempts)` : '') : 'Unsolved')])]);
+})();
+</script></body></html>
