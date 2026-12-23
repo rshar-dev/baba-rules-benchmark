@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rule puzzle pilot</title>
+<style>
+:root { color-scheme: light dark; --bg: #f6f5f1; --card: #fff; --ink: #22231f; --dim: #62645c; --line: #d9d7cd; --accent: #1f6b58; --on: #fff; --bad: #a92f22; --word: #e6efe9; }
+@media (prefers-color-scheme: dark) { :root { --bg: #191a18; --card: #232522; --ink: #ecebe4; --dim: #a5a79d; --line: #3b3d38; --accent: #7cc9b2; --on: #10211c; --bad: #f08a7c; --word: #2f3d37; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 24px; margin: 0; } h2 { font-size: 18px; margin: 0 0 8px; }
+p { margin: 0 0 12px; } .dim { color: var(--dim); font-size: 14px; } .bad { color: var(--bad); }
+nav { display: flex; flex-wrap: wrap; gap: 4px; margin: 20px 0 16px; border-bottom: 1px solid var(--line); }
+nav button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--dim); }
+nav button[aria-selected=true] { color: var(--ink); border-color: var(--accent); font-weight: 600; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--on); font-weight: 600; }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+textarea, input, select { font: inherit; width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+textarea { font: 13px/1.45 ui-monospace, Consolas, monospace; white-space: pre; resize: vertical; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; } label { font-size: 14px; color: var(--dim); }
+.scroll { overflow-x: auto; } table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 14px; } th { color: var(--dim); font-weight: 500; }
+#board { width: auto; } #board td { border: 1px solid var(--line); min-width: 56px; height: 40px; text-align: center; font-size: 12px; padding: 2px; } #board b { background: var(--word); padding: 2px 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rule puzzle pilot</h1>
+  <p class="dim">20 levels, one trial each, up to three attempts. Progress is saved in this browser. Set <span id="fp"></span>.</p>
+  <p id="notice" role="status"></p>
+  <nav role="tablist" id="tabs"></nav>
+  <div id="view"></div>
+</main>
+<script>
+// Deterministic rule-changing puzzle engine. No dependencies; works from file://.
+(function (root) {
+  'use strict';
+  const NOUNS = ['BABA', 'WALL', 'ROCK', 'FLAG', 'WATER', 'SKULL', 'LAVA', 'DOOR', 'KEY', 'ICE'];
+  const PROPS = ['YOU', 'WIN', 'PUSH', 'STOP', 'SINK', 'DEFEAT', 'HOT', 'MELT', 'OPEN', 'SHUT'];
+  // Kinds: 0-9 objects, 10-19 noun words, 20 IS, 21 AND, 22-31 property words.
+  const IS = 20, AND = 21, KINDS = 32;
+  const [YOU, WIN, PUSH, STOP, SINK, DEFEAT, HOT, MELT, OPEN, SHUT] = PROPS.map((_, i) => 1 << i);
+  const CHARS = 'bwrfasldkiBWRFASLDKI=&1234567890';
+  const DIRS = { U: [0, -1], D: [0, 1], L: [-1, 0], R: [1, 0] };
+
+  const isNoun = k => k >= 10 && k < 20;
+  const isProp = k => k >= 22;
+
+  // A state is a sorted array of codes: cell * KINDS + kind.
+  function parseLevel(rows) {
+    const h = rows.length, w = rows[0].length, state = [];
+    rows.forEach((row, y) => {
+      if (row.length !== w) throw new Error('Uneven row ' + y + ': ' + row);
+      [...row].forEach((ch, x) => {
+        if (ch === '.') return;
+        const kind = CHARS.indexOf(ch);
+        if (kind < 0) throw new Error('Unknown character ' + ch);
+        state.push((y * w + x) * KINDS + kind);
+      });
+    });
+    return { w, h, state: state.sort((a, b) => a - b) };
+  }
+
+  const keyOf = state => String.fromCharCode(...state);
+
+  function readRules(state, w, h) {
+    const word = new Int8Array(w * h).fill(-1);
+    for (const c of state) if (c % KINDS >= 10) word[(c / KINDS) | 0] = c % KINDS;
+    const props = new Array(10).fill(0), become = Array.from({ length: 10 }, () => new Set());
+    const list = new Set();
+    const at = (x, y) => (x < 0 || y < 0 || x >= w || y >= h) ? -1 : word[y * w + x];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (at(x, y) !== IS) continue;
+      for (const [dx, dy] of [[1, 0], [0, 1]]) {
+        const left = [], right = [];
+        for (let n = 1; isNoun(at(x - n * dx, y - n * dy)); n += 2) {
+          left.push(at(x - n * dx, y - n * dy) - 10);
+          if (at(x - (n + 1) * dx, y - (n + 1) * dy) !== AND) break;
+        }
+        for (let n = 1; ; n += 2) {
+          const k = at(x + n * dx, y + n * dy);
+          if (!isNoun(k) && !isProp(k)) break;
+          right.push(k);
+          if (at(x + (n + 1) * dx, y + (n + 1) * dy) !== AND) break;
+        }
+        for (const s of left) for (const o of right) {
+          if (isProp(o)) { props[s] |= 1 << (o - 22); list.add(NOUNS[s] + ' IS ' + PROPS[o - 22]); }
+          else { become[s].add(o - 10); list.add(NOUNS[s] + ' IS ' + NOUNS[o - 10]); }
+        }
+      }
+    }
+    return { props, become, list: [...list].sort() };
+  }
+
+  // Rules depend only on the words, so results are cached by word layout.
+  let cache = new Map();
+  function rulesFor(state, w, h) {
+    let key = String.fromCharCode(w, h);
+    for (const c of state) if (c % KINDS >= 10) key += String.fromCharCode(c);
+    let r = cache.get(key);
+    if (!r) {
+      if (cache.size > 200000) cache = new Map();
+      r = readRules(state, w, h); cache.set(key, r);
+    }
+    return r;
+  }
+
+  const propOf = (rules, kind) => kind >= 10 ? PUSH : rules.props[kind];
+
+  function step(level, state, dir) {
+    const { w, h } = level, [dx, dy] = DIRS[dir];
+    const before = rulesFor(state, w, h);
+    const things = state.map(c => ({ cell: (c / KINDS) | 0, kind: c % KINDS }));
+    const cells = new Map();
+    for (const t of things) {
+      t.p = propOf(before, t.kind);
+      if (!cells.has(t.cell)) cells.set(t.cell, []);
+      cells.get(t.cell).push(t);
+    }
+    const next = cell => {
+      const x = cell % w + dx, y = ((cell / w) | 0) + dy;
+      return (x < 0 || y < 0 || x >= w || y >= h) ? -1 : y * w + x;
+    };
+    const opens = (a, b) => ((a.p & OPEN) && (b.p & SHUT)) || ((a.p & SHUT) && (b.p & OPEN));
+    // 1. Movement: every YOU thing moves at once, pushing what is ahead.
+    function canGo(t) {
+      if (t.can !== undefined) return t.can;
+      const n = next(t.cell);
+      if (n < 0) return (t.can = false);
+      for (const o of cells.get(n) || []) {
+        const free = (o.p & PUSH) ? canGo(o) : (o.p & STOP) ? ((o.p & YOU) && canGo(o)) : true;
+        if (!free && !opens(t, o)) return (t.can = false);
+      }
+      return (t.can = true);
+    }
+    function go(t) {
+      if (t.moved || !canGo(t)) return;
+      t.moved = true;
+      for (const o of cells.get(next(t.cell)) || []) if (o.p & PUSH) go(o);
+    }
+    for (const t of things) if (t.p & YOU) go(t);
+    let moved = [];
+    for (const t of things) moved.push((t.moved ? next(t.cell) : t.cell) * KINDS + t.kind);
+
+    // 2. Reread the rules. 3. Transform all objects at once.
+    const rules = rulesFor(moved, w, h);
+    const changed = [];
+    for (const c of moved) {
+      const kind = c % KINDS, cell = (c / KINDS) | 0;
+      if (kind >= 10 || !rules.become[kind].size || rules.become[kind].has(kind)) { changed.push(c); continue; }
+      for (const to of rules.become[kind]) changed.push(cell * KINDS + to);
+    }
+
+    // 4. Destruction, one stage at a time, in every cell.
+    const board = new Map();
+    for (const c of changed) {
+      const cell = (c / KINDS) | 0;
+      if (!board.has(cell)) board.set(cell, []);
+      board.get(cell).push(c % KINDS);
+    }
+    let won = false, alive = false;
+    const out = [];
+    for (const [cell, all] of board) {
+      let ks = all;
+      const p = k => propOf(rules, k), any = bit => ks.some(k => p(k) & bit);
+      if (ks.length > 1 && any(SINK)) ks = [];
+      if (ks.some((a, i) => (p(a) & OPEN) && ks.some((b, j) => i !== j && (p(b) & SHUT)))) ks = ks.filter(k => !(p(k) & (OPEN | SHUT)));
+      if (any(HOT)) ks = ks.filter(k => !(p(k) & MELT));
+      if (any(DEFEAT)) ks = ks.filter(k => !(p(k) & YOU));
+      // 5. Victory uses the rules read in stage 2.
+      if (any(YOU) && any(WIN)) won = true;
+      for (const k of ks) out.push(cell * KINDS + k);
+    }
+    out.sort((a, b) => a - b);
+    // Life is judged by the words still on the board, which govern the next move.
+    const after = rulesFor(out, w, h);
+    alive = out.some(c => propOf(after, c % KINDS) & YOU);
+    return { state: out, won, alive, blocked: keyOf(out) === keyOf(state) };
+  }
+
+  function run(level, moves, maxSteps) {
+    let state = level.state, steps = 0;
+    for (const m of moves) {
+      if (steps >= maxSteps) return { state, steps, outcome: 'step limit' };
+      const r = step(level, state, m);
+      state = r.state; steps++;
+      if (r.won) return { state, steps, outcome: 'won' };
+      if (!r.alive) return { state, steps, outcome: steps >= maxSteps ? 'step limit' : 'nothing is YOU' };
+    }
+    return { state, steps, outcome: steps >= maxSteps ? 'step limit' : 'not solved' };
+  }
+
+  const nameOf = k => k < 10 ? NOUNS[k].toLowerCase() : k < 20 ? NOUNS[k - 10] : k === IS ? 'IS' : k === AND ? 'AND' : PROPS[k - 22];
+
+  function toGrid(level, state) {
+    const { w, h } = level, cells = Array.from({ length: w * h }, () => []);
+    for (const c of state) cells[(c / KINDS) | 0].push(nameOf(c % KINDS));
+    const text = cells.map(c => c.length ? c.join('+') : '.');
+    const widths = Array.from({ length: w }, (_, x) => Math.max(String(x).length, ...Array.from({ length: h }, (_, y) => text[y * w + x].length)));
+    const line = (head, items) => (head.padStart(3) + ' ' + items.map((t, x) => t.padEnd(widths[x])).join(' ')).trimEnd();
+    const rows = [line('', widths.map((_, x) => String(x)))];
+    for (let y = 0; y < h; y++) rows.push(line(String(y), text.slice(y * w, y * w + w)));
+    return rows.join('\n');
+  }
+
+  root.Engine = { parseLevel, readRules, rulesFor, step, run, toGrid, keyOf, KINDS, NOUNS, PROPS };
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
+<script>
+// Lowercase = objects: b baba, w wall, r rock, f flag, a water, s skull, l lava, d door, k key, i ice.
+// Uppercase = the matching noun words. '=' IS, '&' AND.
+// 1 YOU, 2 WIN, 3 PUSH, 4 STOP, 5 SINK, 6 DEFEAT, 7 HOT, 8 MELT, 9 OPEN, 0 SHUT.
+// Order is the playing order: five levels per batch.
+window.LEVELS = [
+  { skill: 'Navigation', best: 20, rows: [
+    'B=1.W=4.F=2',
+    '..w.....w..',
+    'b.w.www.w.f',
+    '..w.w.w.w..',
+    '..w.w.w.w..',
+    '....w...w..',
+    '..www.www..',
+    '...........'] },
+  { skill: 'Breaking rules', best: 9, rows: [
+    'B=1.....F=2',
+    '...........',
+    '.b...W.....',
+    '.....=.www.',
+    '.....4.wfw.',
+    '.......www.',
+    '...........'] },
+  { skill: 'Making rules', best: 18, rows: [
+    'B=1.W=4....',
+    '.......w...',
+    '.b.2...w.f.',
+    '.......w...',
+    '....F=.....',
+    '.......w...',
+    '...........'] },
+  { skill: 'Transforming', best: 11, rows: [
+    'B=1.....F=2',
+    '...........',
+    '.b..F...r..',
+    '...........',
+    '..R=.......',
+    '...........'] },
+  { skill: 'Combining rules', best: 9, rows: [
+    'B=1........',
+    '.......www.',
+    '.b.W.2.wfw.',
+    '...=...www.',
+    '...4.......',
+    '...........',
+    '.F=........',
+    '...........'] },
+
+  { skill: 'Navigation', best: 10, rows: [
+    'B=1W=4R=3F=2',
+    'wwwwwwwwwwww',
+    'w....w.....w',
+    'w.b..r..r.fw',
+    'w....w..w..w',
+    'w....wwwwwww',
+    'wwwwwwwwwwww'] },
+  { skill: 'Breaking rules', best: 9, rows: [
+    'B=1.....F=2',
+    '.......s...',
+    '.b.....s...',
+    '..S=6..s.f.',
+    '.......s...',
+    '.......s...',
+    '.......s...'] },
+  { skill: 'Making rules', best: 12, rows: [
+    'B=1........',
+    '...........',
+    '.b...2.....',
+    '...........',
+    '...F=....f.',
+    '...........',
+    '...........'] },
+  { skill: 'Transforming', best: 17, rows: [
+    'B=1.W=4.F=2',
+    '.......wwww',
+    '.b..K..w..w',
+    '.......w.fw',
+    '.......wwww',
+    '.W=........',
+    '...........'] },
+  { skill: 'Combining rules', best: 17, rows: [
+    'B=1K=3&9F=2',
+    '.......w...',
+    '.b.K...w...',
+    '.......d.f.',
+    '.....r.w...',
+    '.R=....w...',
+    'D=4&0.wwW=4'] },
+
+  { skill: 'Navigation', best: 18, rows: [
+    'B=1R=3A=5F=2',
+    '........aa..',
+    '..b..r..aa..',
+    '........aa.f',
+    '...r....aa..',
+    '........aa..'] },
+  { skill: 'Breaking rules', best: 12, rows: [
+    'B=1W=4L=7F=2',
+    '.......l....',
+    '.b..w..l....',
+    '...wB..l..f.',
+    '....=..l....',
+    '...w8..l....',
+    '.......l....'] },
+  { skill: 'Making rules', best: 8, rows: [
+    'B=1.W=4.F=2',
+    '...........',
+    '.b..1..wwww',
+    '.......wr.f',
+    '..R=...wwww',
+    '...........',
+    '...........'] },
+  { skill: 'Combining rules', best: 12, rows: [
+    'B=1L=7...F=2',
+    '......l.....',
+    '.b.1..l.r...',
+    '......l.W.ww',
+    '.R=...l.=.wf',
+    '......l.4.ww',
+    'B=8...l.....'] },
+  { skill: 'Avoiding traps', best: 22, rows: [
+    'B=1R=3A=5F=2',
+    '....w...aa..',
+    '..r.w...aa..',
+    '........aa.f',
+    '.r..w...aa..',
+    '.b..w...aa..',
+    'W=4.w...aa..'] },
+
+  { skill: 'Navigation', best: 15, rows: [
+    'B=1K=3&9F=2',
+    '......w....',
+    '..k...w....',
+    '......d..f.',
+    '.b....w....',
+    '......w....',
+    'D=4&0.w.W=4'] },
+  { skill: 'Breaking rules', best: 12, rows: [
+    'B=1......F=2',
+    '.....w..s...',
+    '.W=4.w.Ss...',
+    '.....w.=s.f.',
+    '.b...w.6s...',
+    '.....w..s...',
+    '.....w..s...'] },
+  { skill: 'Making rules', best: 17, rows: [
+    'B=1K=3D=4&0',
+    '.......w...',
+    '.b.9...w...',
+    '.......d.f.',
+    '.K=..k.w...',
+    '.......w...',
+    'W=4....wF=2'] },
+  { skill: 'Transforming', best: 11, rows: [
+    'B&R=1L=7F=2',
+    '.......l...',
+    '.b..R..l...',
+    '.......l.f.',
+    '..B=...l...',
+    '.......l...',
+    'B=8....l...'] },
+  { skill: 'Avoiding traps', best: 13, rows: [
+    'W=4..w..F=2',
+    '.....w.....',
+    '.b...w.....',
+    '...B=1...f.',
+    '.....w.....',
+    '.....w.....'] },
+];
+</script>
+<script>
+// Prompts, reply parsing and scoring. No page code here, so it can be tested on its own.
+(function (root) {
+  'use strict';
+  const E = root.Engine, BATCH = 5, TRIES = 3;
+
+  const RULES = `You are playing a grid puzzle game in which the rules are written on the board as movable words. Solve each level in as few moves as you can.
+
+Work only by reasoning. Do not search the web, run code, open files or use any other tool.
+
+READING THE GRID
+- Columns (x) are numbered across the top from the left. Rows (y) are numbered down the side from the top. Both start at 0.
+- "." is an empty cell. Lowercase names are objects: baba, wall, rock, flag, water, skull, lava, door, key.
+- UPPERCASE names are word blocks lying on the board, such as BABA, IS, YOU.
+- "+" joins things in the same cell, such as baba+flag.
+
+RULES ON THE BOARD
+- A rule is active when its words are in adjacent cells reading left to right or top to bottom: NOUN IS PROPERTY or NOUN IS NOUN.
+- AND joins nouns or properties: BABA AND ROCK IS YOU, or WALL IS STOP AND HOT. Each IS is read separately.
+- Only rules currently spelled out on the board apply. Moving a word can make or break rules.
+- An object with no active rule does nothing, and other things can share its cell.
+
+PROPERTIES
+- YOU: you control every such object. They all move together.
+- WIN: you win when a YOU object shares a cell with a WIN object, or one object is both.
+- PUSH: is pushed when something moves into it. Word blocks can always be pushed.
+- STOP: nothing can move into its cell. If an object is both PUSH and STOP, it is pushed.
+- SINK: if a SINK object shares a cell with anything else, including a word, everything in that cell is destroyed.
+- HOT and MELT: a MELT object in a cell with a HOT object is destroyed. The HOT object stays.
+- OPEN and SHUT: when an OPEN thing and a SHUT thing share a cell, both are destroyed. An OPEN thing may move into a SHUT thing even if it is STOP, and the reverse.
+- DEFEAT: YOU objects in a cell with a DEFEAT object are destroyed.
+- NOUN IS NOUN: every object of the first kind turns into the second kind. X IS X keeps X from changing. If a noun has several targets, it becomes one of each.
+
+MOVING
+- U, D, L and R move up, down, left and right by one cell.
+- The board edge is solid. A line of pushable things moves together, or not at all if the front one is blocked.
+
+ORDER WITHIN EACH MOVE
+1. YOU objects move and push, using the rules at the start of the move.
+2. The rules are read again.
+3. Objects transform, all at once.
+4. Things are destroyed in every cell, in this order: SINK, OPEN/SHUT, HOT/MELT, DEFEAT.
+5. Victory is checked. Steps 3 to 5 all use the rules read in step 2.
+
+ATTEMPTS AND SCORING
+- You have up to 3 attempts per level. Every attempt starts from the original grid.
+- Every move counts as one step, including blocked moves and all moves in failed attempts. Fewer total steps is better.
+- Moves after a win are ignored. An attempt ends early if nothing is YOU.
+- Each level also has a total step limit that is not shown. It is generous, but long guesses can use it up.
+- A missing, repeated or badly formatted line uses up one attempt for that level.
+
+HOW TO REPLY
+Reply with exactly one line per requested level and nothing else, using only the letters U, D, L and R:
+L99: RRUULD`;
+
+  function create(levels) {
+    const parsed = levels.map(l => E.parseLevel(l.rows));
+    const cap = i => Math.max(30, 5 * levels[i].best);
+    const batches = Math.ceil(levels.length / BATCH);
+    const inBatch = b => levels.map((_, i) => i).slice((b - 1) * BATCH, b * BATCH);
+    const id = i => 'L' + (i + 1);
+
+    // Short fingerprint of everything that must stay frozen once scoring starts.
+    const fingerprint = (() => {
+      let h = 0x811c9dc5;
+      for (const ch of RULES + JSON.stringify(levels) + BATCH + TRIES) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+      return h.toString(16).padStart(8, '0');
+    })();
+
+    const newRun = name => ({ name, version: '', reasoning: '', tools: 'Instructions only', attempts: [], rounds: [], usage: {}, flags: {}, corrections: 0 });
+
+    function status(run, i) {
+      const a = run.attempts.filter(t => t.level === i), last = a[a.length - 1];
+      const steps = a.reduce((s, t) => s + t.steps, 0), won = !!last && last.outcome === 'won';
+      const done = won || a.length >= TRIES || (!!last && last.outcome === 'step limit');
+      return { attempts: a.length, steps, won, done, last };
+    }
+    const open = (run, b) => inBatch(b).filter(i => !status(run, i).done);
+    const batchDone = (run, b) => open(run, b).length === 0;
+    const currentBatch = run => { for (let b = 1; b <= batches; b++) if (!batchDone(run, b)) return b; return 0; };
+
+    function parseReply(text, wanted) {
+      const found = {}, stray = [];
+      for (const raw of text.split(/\r?\n/)) {
+        const line = raw.replace(/[`*]/g, '').trim();
+        const m = line.match(/^(?:[-•]\s*)?L\s*(\d+)\s*[:.\-–]\s*(.*)$/i);
+        if (!m) { if (line) stray.push(raw); continue; }
+        const i = Number(m[1]) - 1;
+        if (!wanted.includes(i)) { stray.push(raw); continue; }
+        (found[i] = found[i] || []).push(m[2]);
+      }
+      const answers = wanted.map(i => {
+        const f = found[i] || [];
+        if (!f.length) return { level: i, problem: 'missing', submitted: '' };
+        if (f.length > 1) return { level: i, problem: 'duplicate', submitted: f.join(' | ') };
+        const moves = f[0].replace(/[\s,]/g, '').toUpperCase();
+        return /^[UDLR]+$/.test(moves) ? { level: i, moves, submitted: f[0].trim() } : { level: i, problem: 'malformed', submitted: f[0].trim() };
+      });
+      return { answers, stray };
+    }
+
+    // Plays one pasted reply. Returns the attempts it added.
+    function record(run, text) {
+      const b = currentBatch(run);
+      if (!b) throw new Error('Run is complete');
+      const { answers } = parseReply(text, open(run, b));
+      const n = run.rounds.length, added = answers.map(a => {
+        const s = status(run, a.level), base = { level: a.level, batch: b, round: n, attempt: s.attempts + 1, submitted: a.submitted };
+        if (a.problem) return Object.assign(base, { executed: '', steps: 0, outcome: a.problem });
+        const r = E.run(parsed[a.level], a.moves, cap(a.level) - s.steps);
+        return Object.assign(base, { executed: a.moves.slice(0, r.steps), steps: r.steps, outcome: r.outcome });
+      });
+      run.attempts.push(...added);
+      run.rounds.push({ batch: b, reply: text });
+      return added;
+    }
+    function undo(run) {
+      if (!run.rounds.length) return '';
+      const last = run.rounds.pop();
+      run.attempts = run.attempts.filter(a => a.round !== run.rounds.length);
+      run.corrections++;
+      return last.reply;
+    }
+
+    const replay = a => { let s = parsed[a.level].state; for (const m of a.executed) s = E.step(parsed[a.level], s, m).state; return s; };
+    const ruleList = (i, state) => E.readRules(state, parsed[i].w, parsed[i].h).list.join('; ') || 'none';
+    const levelText = i => `${id(i)}\n${E.toGrid(parsed[i], parsed[i].state)}`;
+
+    function feedback(run, round) {
+      return run.attempts.filter(a => a.round === round).map(a => {
+        const s = status(run, a.level), head = id(a.level) + ': ';
+        if (a.outcome === 'won') return head + `solved. ${s.steps} total steps.`;
+        const left = TRIES - a.attempt;
+        const end = a.outcome === 'step limit' ? 'Step limit reached. This level is closed.' : left ? `Attempts left: ${left}.` : 'No attempts left. This level is closed.';
+        if (['missing', 'duplicate', 'malformed'].includes(a.outcome)) return head + `your answer was ${a.outcome}, so no moves were made. ${end}`;
+        const why = a.outcome === 'nothing is YOU' ? `The attempt ended after ${a.steps} moves because nothing is YOU.` : `Not solved after ${a.steps} moves.`;
+        if (s.done) return head + `${why} ${end}`;
+        const st = replay(a);
+        return head + `${why} ${end}\nFinal grid:\n${E.toGrid(parsed[a.level], st)}\nActive rules: ${ruleList(a.level, st)}`;
+      }).join('\n\n');
+    }
+
+    // The next message to send to the model.
+    function prompt(run) {
+      const b = currentBatch(run), n = run.rounds.length;
+      const last = n ? feedback(run, n - 1) : '';
+      if (!b) return last ? 'RESULTS\n\n' + last + '\n\nAll levels are finished. No reply is needed.' : '';
+      const ids = open(run, b).map(id).join(', ');
+      const fresh = inBatch(b).every(i => !status(run, i).attempts);
+      const parts = [];
+      if (!n) parts.push(RULES); else parts.push('RESULTS\n\n' + last);
+      if (fresh) parts.push((n ? 'NEW LEVELS' : 'LEVELS') + '\n\n' + inBatch(b).map(levelText).join('\n\n'));
+      else parts.push('Try the unsolved levels again. Each one restarts from its original grid, not the final grid above.');
+      parts.push(`Reply with one line for each of: ${ids}. Moves only, no explanation.`);
+      return parts.join('\n\n');
+    }
+
+    function summary(runs) {
+      const shared = levels.map((_, i) => i).filter(i => runs.every(r => status(r, i).won));
+      const per = runs.map(r => {
+        const st = levels.map((_, i) => status(r, i)), done = st.filter(s => s.done), sum = f => shared.reduce((t, i) => t + f(i), 0);
+        return {
+          finished: done.length,
+          solved: st.filter(s => s.won).length,
+          first: st.filter(s => s.won && s.attempts === 1).length,
+          optimal: st.filter((s, i) => s.won && s.steps === levels[i].best).length,
+          sharedSteps: shared.length ? sum(i => st[i].steps) : null,
+          efficiency: shared.length ? sum(i => 100 * levels[i].best / st[i].steps) / shared.length : null,
+          attempts: done.length ? done.reduce((t, s) => t + s.attempts, 0) / done.length : null,
+        };
+      });
+      return { shared, sharedBest: shared.reduce((t, i) => t + levels[i].best, 0), per };
+    }
+
+    function csv(runs) {
+      const q = v => { let s = String(v == null ? '' : v); if (/^[=+\-@]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+      const head = ['model', 'version', 'reasoning_setting', 'tool_control', 'batch', 'level', 'skill', 'attempt', 'submitted_moves', 'executed_moves', 'steps', 'cumulative_steps', 'outcome', 'shortest', 'batch_usage', 'batch_flag', 'corrections', 'fingerprint'];
+      const rows = [head];
+      for (const r of runs) {
+        const total = {};
+        for (const a of r.attempts) {
+          total[a.level] = (total[a.level] || 0) + a.steps;
+          rows.push([r.name, r.version, r.reasoning, r.tools, a.batch, id(a.level), levels[a.level].skill, a.attempt, a.submitted, a.executed, a.steps, total[a.level], a.outcome, levels[a.level].best, r.usage[a.batch] || 'unknown', r.flags[a.batch] || '', r.corrections, fingerprint]);
+        }
+      }
+      return rows.map(r => r.map(q).join(',')).join('\r\n');
+    }
+
+    return { levels, parsed, batches, inBatch, id, cap, fingerprint, newRun, status, open, batchDone, currentBatch, parseReply, record, undo, prompt, summary, csv };
+  }
+  root.Protocol = { create, RULES };
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
+<script>
+'use strict';
+// Change these two names to compare other models.
+const MODELS = ['Opus 5.6', 'Astra 6.3'];
+const P = Protocol.create(LEVELS), KEY = 'rule-pilot-' + P.fingerprint, $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fresh = () => ({ fingerprint: P.fingerprint, go: false, runs: MODELS.map(P.newRun) });
+let data = fresh(), tab = 0, armed = false, draft = ['', ''], play = { i: 0, state: P.parsed[0].state, past: [], note: '' };
+try { data = JSON.parse(localStorage.getItem(KEY)) || data; } catch (e) { say('Saved progress could not be read.'); }
+$('fp').textContent = P.fingerprint;
+
+function say(t) { $('notice').textContent = t; }
+function save() { try { localStorage.setItem(KEY, JSON.stringify(data)); } catch (e) { say('This browser is not saving progress. Download a backup before closing.'); } }
+function download(name, text, type) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const describe = a => a.problem ? 'Problem: ' + a.problem + ' (uses one attempt)' : a.moves.length + ' moves';
+const firstDone = () => data.runs.every(r => P.batchDone(r, 1));
+const TABS = [...MODELS, 'Results', 'Levels'];
+
+function draw() {
+  $('tabs').innerHTML = TABS.map((t, i) => `<button role="tab" aria-selected="${i === tab}" data-tab="${i}">${t}</button>`).join('');
+  $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => { tab = Number(b.dataset.tab); armed = false; say(''); draw(); });
+  tab < 2 ? drawRun() : tab === 2 ? drawResults() : drawLevels();
+}
+
+function drawRun() {
+  const r = data.runs[tab], b = P.currentBatch(r), locked = b > 1 && !data.go;
+  const shown = b === 0 ? P.batches : locked ? 1 : b, text = P.prompt(r);
+  const usageFor = b === 0 ? P.batches : r.attempts.some(a => a.batch === b) ? b : Math.max(1, b - 1);
+  $('view').innerHTML = `
+  <section><h2>Setup</h2><div class="fields">
+    <label>Exact model version<input id="version" value="${esc(r.version)}"></label>
+    <label>Reasoning setting<input id="reasoning" value="${esc(r.reasoning)}"></label>
+    <label>Search and tools<select id="tools">${['Instructions only', 'Switched off in the app'].map(o => `<option${o === r.tools ? ' selected' : ''}>${o}</option>`).join('')}</select></label>
+  </div></section>
+  ${locked ? `<section><h2>Paused after the first five levels</h2>
+    <p>${firstDone() ? 'Both models have finished. Compare their usage, then decide whether the other 15 levels are worth it.' : 'Finish the first five with the other model before continuing.'}</p>
+    <button class="main" id="go" ${firstDone() ? '' : 'disabled'}>Continue to the next levels</button></section>`
+  : `<section><h2>${b ? `Batch ${b} of ${P.batches}: copy this into the chat` : 'All levels finished'}</h2>
+    <p class="dim">${r.rounds.length ? 'Paste it into the same chat as before.' : 'Start a new chat for this model, with web search, code and memory off.'}</p>
+    <textarea id="prompt" rows="14" readonly aria-label="Prompt to copy">${esc(text)}</textarea>
+    <div class="row"><button class="main" id="copy">Copy prompt</button></div></section>`}
+  ${b && !locked ? `<section><h2>Paste the reply</h2>
+    <textarea id="reply" rows="6" aria-label="Model reply" placeholder="L1: RRUULD">${esc(draft[tab])}</textarea>
+    <div class="row"><button id="check">Check reply</button><button class="main" id="record" disabled>Record it</button></div>
+    <div id="preview" class="scroll"></div></section>` : ''}
+  <section><h2>Usage for batch ${usageFor}</h2><div class="fields">
+    <label>Usage shown by the app, or leave blank if unknown<input id="usage" value="${esc(r.usage[usageFor])}"></label>
+    <label>Flag, such as "used web search"<input id="flag" value="${esc(r.flags[usageFor])}"></label></div></section>
+  <section><h2>Progress</h2><div class="scroll">${levelTable([r])}</div>
+    <div class="row"><button id="undo" ${r.rounds.length ? '' : 'disabled'}>Undo last recorded reply</button><span class="dim">Only for copying or service errors. Corrections: ${r.corrections}</span></div></section>`;
+  for (const k of ['version', 'reasoning', 'tools']) $(k).onchange = e => { r[k] = e.target.value; save(); };
+  $('usage').onchange = e => { r.usage[usageFor] = e.target.value; save(); };
+  $('flag').onchange = e => { r.flags[usageFor] = e.target.value; save(); };
+  $('undo').onclick = () => { draft[tab] = P.undo(r); save(); say('Last reply removed. Its text is back in the reply box.'); draw(); };
+  if ($('go')) $('go').onclick = () => { data.go = true; save(); draw(); };
+  if ($('copy')) $('copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(text); say('Prompt copied.'); }
+    catch (e) { $('prompt').focus(); $('prompt').select(); say('Press Ctrl+C to copy the selected prompt.'); }
+  };
+  if ($('reply')) {
+    $('reply').oninput = e => { draft[tab] = e.target.value; $('record').disabled = true; $('preview').innerHTML = ''; };
+    $('check').onclick = () => {
+      const x = P.parseReply(draft[tab], P.open(r, b));
+      $('preview').innerHTML = `<table><tr><th>Level</th><th>Read as</th><th>Check</th></tr>${x.answers.map(a => `<tr><td>${P.id(a.level)}</td><td>${esc(a.moves || a.submitted || '-')}</td><td class="${a.problem ? 'bad' : ''}">${describe(a)}</td></tr>`).join('')}</table>${x.stray.length ? `<p class="dim">Ignored ${x.stray.length} other line(s).</p>` : ''}`;
+      $('record').disabled = !draft[tab].trim();
+    };
+    $('record').onclick = () => {
+      const added = P.record(r, draft[tab]); draft[tab] = ''; save();
+      say(added.map(a => P.id(a.level) + ' ' + a.outcome).join(', ') + '.'); draw(); scrollTo(0, 0);
+    };
+  }
+}
+
+function cell(r, i) {
+  const s = P.status(r, i);
+  if (!s.attempts) return '<td>-</td>';
+  return `<td class="${s.done && !s.won ? 'bad' : ''}">${s.won ? s.steps + ' steps' : s.done ? 'Unsolved, ' + s.steps + ' used' : 'In progress, ' + s.steps + ' used'} (${s.attempts} ${s.attempts === 1 ? 'attempt' : 'attempts'})</td>`;
+}
+const levelTable = runs => `<table><tr><th>Level</th><th>Skill</th><th>Shortest</th>${runs.map(r => `<th>${esc(r.name)}</th>`).join('')}</tr>${LEVELS.map((l, i) => `<tr><td>${P.id(i)}</td><td>${l.skill}</td><td>${l.best}</td>${runs.map(r => cell(r, i)).join('')}</tr>`).join('')}</table>`;
+
+function drawResults() {
+  const s = P.summary(data.runs), [a, b] = s.per, none = 'Unavailable';
+  const usage = r => { const u = Object.keys(r.usage).filter(k => r.usage[k]); return u.length ? u.map(k => `Batch ${k}: ${esc(r.usage[k])}`).join('<br>') : 'Unknown'; };
+  const rows = [
+    ['Levels solved', ...s.per.map(p => `${p.solved} / ${p.finished}`)],
+    ['First-attempt wins', ...s.per.map(p => `${p.first} / ${p.finished}`)],
+    ['Wins in the shortest possible steps', ...s.per.map(p => `${p.optimal} / ${p.finished}`)],
+    [`Total steps on ${s.shared.length} shared wins (shortest: ${s.sharedBest})`, ...s.per.map(p => p.sharedSteps == null ? none : p.sharedSteps)],
+    ['Mean efficiency on shared wins', ...s.per.map(p => p.efficiency == null ? none : p.efficiency.toFixed(1) + '%')],
+    ['Mean attempts on finished levels', ...s.per.map(p => p.attempts == null ? none : p.attempts.toFixed(2))],
+    ['Reported usage', ...data.runs.map(usage)]];
+  const uneven = a.finished !== b.finished;
+  $('view').innerHTML = `<section><h2>Comparison</h2>${uneven ? '<p class="bad">The models have finished different numbers of levels, so do not compare them yet.</p>' : ''}
+    <div class="scroll"><table><tr><th>Measure</th>${data.runs.map(r => `<th>${esc(r.name)}</th>`).join('')}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table></div>
+    <p class="dim" style="margin-top:12px">Steps include failed attempts. One run of 20 levels cannot settle a small gap.</p></section>
+  <section><h2>Every level</h2><div class="scroll">${levelTable(data.runs)}</div></section>
+  <section><h2>Files</h2><div class="row"><button class="main" id="csv">Download CSV</button><button id="backup">Download backup</button>
+    <label>Restore a backup <input type="file" id="restore" accept=".json"></label><button id="reset">${armed ? 'Click again to erase everything' : 'Erase all results'}</button></div></section>`;
+  $('csv').onclick = () => download('pilot-results.csv', '\ufeff' + P.csv(data.runs), 'text/csv');
+  $('backup').onclick = () => download('pilot-backup.json', JSON.stringify(data, null, 1), 'application/json');
+  $('restore').onchange = async e => {
+    try {
+      const d = JSON.parse(await e.target.files[0].text());
+      if (d.fingerprint !== P.fingerprint || !Array.isArray(d.runs) || d.runs.length !== 2) throw new Error();
+      data = d; save(); say('Backup restored.'); draw();
+    } catch (x) { say('That file is not a backup of this level set.'); }
+  };
+  $('reset').onclick = () => { if (armed) { data = fresh(); draft = ['', '']; save(); say('All results erased.'); } armed = !armed; draw(); };
+}
+
+function drawLevels() {
+  const l = P.parsed[play.i], cells = Array.from({ length: l.w * l.h }, () => []);
+  const names = [...Engine.NOUNS.map(n => n.toLowerCase()), ...Engine.NOUNS, 'IS', 'AND', ...Engine.PROPS];
+  for (const c of play.state) cells[(c / Engine.KINDS) | 0].push(c % Engine.KINDS);
+  const runs = data.runs.flatMap(r => r.attempts.filter(a => a.level === play.i && a.executed).map(a => ({ label: `${r.name}, attempt ${a.attempt} (${a.outcome})`, moves: a.executed })));
+  $('view').innerHTML = `<section><h2>Try or replay a level</h2>
+    <p class="dim">Use the arrow keys. This does not affect the results.</p>
+    <div class="fields"><label>Level<select id="pick">${LEVELS.map((v, i) => `<option value="${i}"${i === play.i ? ' selected' : ''}>${P.id(i)}: ${v.skill}</option>`).join('')}</select></label>
+    <label>Recorded attempt<select id="rec"><option value="">Choose one to load</option>${runs.map((v, i) => `<option value="${i}">${esc(v.label)}</option>`).join('')}</select></label></div>
+    <div class="scroll" style="margin-top:12px"><table id="board">${Array.from({ length: l.h }, (_, y) => `<tr>${Array.from({ length: l.w }, (_, x) => `<td>${cells[y * l.w + x].map(k => k >= 10 ? `<b>${names[k]}</b>` : names[k]).join(' ')}</td>`).join('')}</tr>`).join('')}</table></div>
+    <p style="margin-top:12px">${play.past.length} steps. ${esc(play.note)}</p>
+    <div class="row">${[['U', 'Up'], ['D', 'Down'], ['L', 'Left'], ['R', 'Right']].map(([d, t]) => `<button data-d="${d}">${t}</button>`).join('')}<button id="back" ${play.past.length ? '' : 'disabled'}>Undo</button><button id="again">Restart</button><button id="next" ${play.queue ? '' : 'disabled'}>Next replay move</button></div></section>`;
+  const load = i => { play = { i, state: P.parsed[i].state, past: [], note: '' }; };
+  $('pick').onchange = e => { load(Number(e.target.value)); draw(); };
+  $('rec').onchange = e => { if (e.target.value === '') return; const v = runs[e.target.value]; load(play.i); play.queue = v.moves; play.note = 'Replaying ' + v.label + '.'; draw(); };
+  document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { play.queue = ''; move(b.dataset.d); });
+  $('back').onclick = () => { play.state = play.past.pop(); play.over = false; play.queue = ''; play.note = ''; draw(); };
+  $('again').onclick = () => { load(play.i); draw(); };
+  $('next').onclick = () => { const m = play.queue[0]; play.queue = play.queue.slice(1); move(m); };
+}
+function move(d) {
+  if (play.over) return;
+  const r = Engine.step(P.parsed[play.i], play.state, d);
+  play.past.push(play.state); play.state = r.state; play.over = r.won || !r.alive;
+  play.note = r.won ? 'Solved.' : r.alive ? '' : 'Nothing is YOU. Undo or restart.';
+  draw();
+}
+addEventListener('keydown', e => {
+  const d = { ArrowUp: 'U', ArrowDown: 'D', ArrowLeft: 'L', ArrowRight: 'R' }[e.key];
+  if (tab !== 3 || !d || /SELECT|INPUT|TEXTAREA/.test(e.target.tagName)) return;
+  e.preventDefault(); play.queue = ''; move(d);
+});
+draw();
+</script>
+</body>
+</html>
