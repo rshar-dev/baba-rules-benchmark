@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rule puzzle pilot</title>
+<style>
+:root { color-scheme: light dark; --bg: #f6f5f1; --card: #fff; --ink: #22231f; --dim: #62645c; --line: #d9d7cd; --accent: #1f6b58; --on: #fff; --bad: #a92f22; --word: #e6efe9; }
+@media (prefers-color-scheme: dark) { :root { --bg: #191a18; --card: #232522; --ink: #ecebe4; --dim: #a5a79d; --line: #3b3d38; --accent: #7cc9b2; --on: #10211c; --bad: #f08a7c; --word: #2f3d37; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 24px; margin: 0; } h2 { font-size: 18px; margin: 0 0 8px; }
+p { margin: 0 0 12px; } .dim { color: var(--dim); font-size: 14px; } .bad { color: var(--bad); }
+nav { display: flex; flex-wrap: wrap; gap: 4px; margin: 20px 0 16px; border-bottom: 1px solid var(--line); }
+nav button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--dim); }
+nav button[aria-selected=true] { color: var(--ink); border-color: var(--accent); font-weight: 600; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--on); font-weight: 600; }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+textarea, input, select { font: inherit; width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+textarea { font: 13px/1.45 ui-monospace, Consolas, monospace; white-space: pre; resize: vertical; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; } label { font-size: 14px; color: var(--dim); }
+.scroll { overflow-x: auto; } table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 14px; } th { color: var(--dim); font-weight: 500; }
+#board { width: auto; } #board td { border: 1px solid var(--line); min-width: 56px; height: 40px; text-align: center; font-size: 12px; padding: 2px; } #board b { background: var(--word); padding: 2px 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rule puzzle pilot</h1>
+  <p class="dim">20 levels, one trial each, up to three attempts. Progress is saved in this browser. Set <span id="fp"></span>.</p>
+  <p id="notice" role="status"></p>
+  <nav role="tablist" id="tabs"></nav>
+  <div id="view"></div>
+</main>
+<script src="engine.js"></script>
+<script src="levels.js"></script>
+<script src="protocol.js"></script>
+<script>
+'use strict';
+// Change these two names to compare other models.
+const MODELS = ['Opus 5.6', 'Astra 6.3'];
+const P = Protocol.create(LEVELS), KEY = 'rule-pilot-' + P.fingerprint, $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fresh = () => ({ fingerprint: P.fingerprint, go: false, runs: MODELS.map(P.newRun) });
+let data = fresh(), tab = 0, armed = false, draft = ['', ''], play = { i: 0, state: P.parsed[0].state, past: [], note: '' };
+try { data = JSON.parse(localStorage.getItem(KEY)) || data; } catch (e) { say('Saved progress could not be read.'); }
+$('fp').textContent = P.fingerprint;
+
+function say(t) { $('notice').textContent = t; }
+function save() { try { localStorage.setItem(KEY, JSON.stringify(data)); } catch (e) { say('This browser is not saving progress. Download a backup before closing.'); } }
+function download(name, text, type) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const describe = a => a.problem ? 'Problem: ' + a.problem + ' (uses one attempt)' : a.moves.length + ' moves';
+const firstDone = () => data.runs.every(r => P.batchDone(r, 1));
+const TABS = [...MODELS, 'Results', 'Levels'];
+
+function draw() {
+  $('tabs').innerHTML = TABS.map((t, i) => `<button role="tab" aria-selected="${i === tab}" data-tab="${i}">${t}</button>`).join('');
+  $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => { tab = Number(b.dataset.tab); armed = false; say(''); draw(); });
+  tab < 2 ? drawRun() : tab === 2 ? drawResults() : drawLevels();
+}
+
+function drawRun() {
+  const r = data.runs[tab], b = P.currentBatch(r), locked = b > 1 && !data.go;
+  const shown = b === 0 ? P.batches : locked ? 1 : b, text = P.prompt(r);
+  const usageFor = b === 0 ? P.batches : r.attempts.some(a => a.batch === b) ? b : Math.max(1, b - 1);
+  $('view').innerHTML = `
+  <section><h2>Setup</h2><div class="fields">
+    <label>Exact model version<input id="version" value="${esc(r.version)}"></label>
+    <label>Reasoning setting<input id="reasoning" value="${esc(r.reasoning)}"></label>
+    <label>Search and tools<select id="tools">${['Instructions only', 'Switched off in the app'].map(o => `<option${o === r.tools ? ' selected' : ''}>${o}</option>`).join('')}</select></label>
+  </div></section>
+  ${locked ? `<section><h2>Paused after the first five levels</h2>
+    <p>${firstDone() ? 'Both models have finished. Compare their usage, then decide whether the other 15 levels are worth it.' : 'Finish the first five with the other model before continuing.'}</p>
+    <button class="main" id="go" ${firstDone() ? '' : 'disabled'}>Continue to the next levels</button></section>`
+  : `<section><h2>${b ? `Batch ${b} of ${P.batches}: copy this into the chat` : 'All levels finished'}</h2>
+    <p class="dim">${r.rounds.length ? 'Paste it into the same chat as before.' : 'Start a new chat for this model, with web search, code and memory off.'}</p>
+    <textarea id="prompt" rows="14" readonly aria-label="Prompt to copy">${esc(text)}</textarea>
+    <div class="row"><button class="main" id="copy">Copy prompt</button></div></section>`}
+  ${b && !locked ? `<section><h2>Paste the reply</h2>
+    <textarea id="reply" rows="6" aria-label="Model reply" placeholder="L1: RRUULD">${esc(draft[tab])}</textarea>
+    <div class="row"><button id="check">Check reply</button><button class="main" id="record" disabled>Record it</button></div>
+    <div id="preview" class="scroll"></div></section>` : ''}
+  <section><h2>Usage for batch ${usageFor}</h2><div class="fields">
+    <label>Usage shown by the app, or leave blank if unknown<input id="usage" value="${esc(r.usage[usageFor])}"></label>
+    <label>Flag, such as "used web search"<input id="flag" value="${esc(r.flags[usageFor])}"></label></div></section>
+  <section><h2>Progress</h2><div class="scroll">${levelTable([r])}</div>
+    <div class="row"><button id="undo" ${r.rounds.length ? '' : 'disabled'}>Undo last recorded reply</button><span class="dim">Only for copying or service errors. Corrections: ${r.corrections}</span></div></section>`;
+  for (const k of ['version', 'reasoning', 'tools']) $(k).onchange = e => { r[k] = e.target.value; save(); };
+  $('usage').onchange = e => { r.usage[usageFor] = e.target.value; save(); };
+  $('flag').onchange = e => { r.flags[usageFor] = e.target.value; save(); };
+  $('undo').onclick = () => { draft[tab] = P.undo(r); save(); say('Last reply removed. Its text is back in the reply box.'); draw(); };
+  if ($('go')) $('go').onclick = () => { data.go = true; save(); draw(); };
+  if ($('copy')) $('copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(text); say('Prompt copied.'); }
+    catch (e) { $('prompt').focus(); $('prompt').select(); say('Press Ctrl+C to copy the selected prompt.'); }
+  };
+  if ($('reply')) {
+    $('reply').oninput = e => { draft[tab] = e.target.value; $('record').disabled = true; $('preview').innerHTML = ''; };
+    $('check').onclick = () => {
+      const x = P.parseReply(draft[tab], P.open(r, b));
+      $('preview').innerHTML = `<table><tr><th>Level</th><th>Read as</th><th>Check</th></tr>${x.answers.map(a => `<tr><td>${P.id(a.level)}</td><td>${esc(a.moves || a.submitted || '-')}</td><td class="${a.problem ? 'bad' : ''}">${describe(a)}</td></tr>`).join('')}</table>${x.stray.length ? `<p class="dim">Ignored ${x.stray.length} other line(s).</p>` : ''}`;
+      $('record').disabled = !draft[tab].trim();
+    };
+    $('record').onclick = () => {
+      const added = P.record(r, draft[tab]); draft[tab] = ''; save();
+      say(added.map(a => P.id(a.level) + ' ' + a.outcome).join(', ') + '.'); draw(); scrollTo(0, 0);
+    };
+  }
+}
+
+function cell(r, i) {
+  const s = P.status(r, i);
+  if (!s.attempts) return '<td>-</td>';
+  return `<td class="${s.done && !s.won ? 'bad' : ''}">${s.won ? s.steps + ' steps' : s.done ? 'Unsolved, ' + s.steps + ' used' : 'In progress, ' + s.steps + ' used'} (${s.attempts} ${s.attempts === 1 ? 'attempt' : 'attempts'})</td>`;
+}
+const levelTable = runs => `<table><tr><th>Level</th><th>Skill</th><th>Shortest</th>${runs.map(r => `<th>${esc(r.name)}</th>`).join('')}</tr>${LEVELS.map((l, i) => `<tr><td>${P.id(i)}</td><td>${l.skill}</td><td>${l.best}</td>${runs.map(r => cell(r, i)).join('')}</tr>`).join('')}</table>`;
+
+function drawResults() {
+  const s = P.summary(data.runs), [a, b] = s.per, none = 'Unavailable';
+  const usage = r => { const u = Object.keys(r.usage).filter(k => r.usage[k]); return u.length ? u.map(k => `Batch ${k}: ${esc(r.usage[k])}`).join('<br>') : 'Unknown'; };
+  const rows = [
+    ['Levels solved', ...s.per.map(p => `${p.solved} / ${p.finished}`)],
+    ['First-attempt wins', ...s.per.map(p => `${p.first} / ${p.finished}`)],
+    ['Wins in the shortest possible steps', ...s.per.map(p => `${p.optimal} / ${p.finished}`)],
+    [`Total steps on ${s.shared.length} shared wins (shortest: ${s.sharedBest})`, ...s.per.map(p => p.sharedSteps == null ? none : p.sharedSteps)],
+    ['Mean efficiency on shared wins', ...s.per.map(p => p.efficiency == null ? none : p.efficiency.toFixed(1) + '%')],
+    ['Mean attempts on finished levels', ...s.per.map(p => p.attempts == null ? none : p.attempts.toFixed(2))],
+    ['Reported usage', ...data.runs.map(usage)]];
+  const uneven = a.finished !== b.finished;
+  $('view').innerHTML = `<section><h2>Comparison</h2>${uneven ? '<p class="bad">The models have finished different numbers of levels, so do not compare them yet.</p>' : ''}
+    <div class="scroll"><table><tr><th>Measure</th>${data.runs.map(r => `<th>${esc(r.name)}</th>`).join('')}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table></div>
+    <p class="dim" style="margin-top:12px">Steps include failed attempts. One run of 20 levels cannot settle a small gap.</p></section>
+  <section><h2>Every level</h2><div class="scroll">${levelTable(data.runs)}</div></section>
+  <section><h2>Files</h2><div class="row"><button class="main" id="csv">Download CSV</button><button id="backup">Download backup</button>
+    <label>Restore a backup <input type="file" id="restore" accept=".json"></label><button id="reset">${armed ? 'Click again to erase everything' : 'Erase all results'}</button></div></section>`;
+  $('csv').onclick = () => download('pilot-results.csv', '\ufeff' + P.csv(data.runs), 'text/csv');
+  $('backup').onclick = () => download('pilot-backup.json', JSON.stringify(data, null, 1), 'application/json');
+  $('restore').onchange = async e => {
+    try {
+      const d = JSON.parse(await e.target.files[0].text());
+      if (d.fingerprint !== P.fingerprint || !Array.isArray(d.runs) || d.runs.length !== 2) throw new Error();
+      data = d; save(); say('Backup restored.'); draw();
+    } catch (x) { say('That file is not a backup of this level set.'); }
+  };
+  $('reset').onclick = () => { if (armed) { data = fresh(); draft = ['', '']; save(); say('All results erased.'); } armed = !armed; draw(); };
+}
+
+function drawLevels() {
+  const l = P.parsed[play.i], cells = Array.from({ length: l.w * l.h }, () => []);
+  const names = [...Engine.NOUNS.map(n => n.toLowerCase()), ...Engine.NOUNS, 'IS', 'AND', ...Engine.PROPS];
+  for (const c of play.state) cells[(c / Engine.KINDS) | 0].push(c % Engine.KINDS);
+  const runs = data.runs.flatMap(r => r.attempts.filter(a => a.level === play.i && a.executed).map(a => ({ label: `${r.name}, attempt ${a.attempt} (${a.outcome})`, moves: a.executed })));
+  $('view').innerHTML = `<section><h2>Try or replay a level</h2>
+    <p class="dim">Use the arrow keys. This does not affect the results.</p>
+    <div class="fields"><label>Level<select id="pick">${LEVELS.map((v, i) => `<option value="${i}"${i === play.i ? ' selected' : ''}>${P.id(i)}: ${v.skill}</option>`).join('')}</select></label>
+    <label>Recorded attempt<select id="rec"><option value="">Choose one to load</option>${runs.map((v, i) => `<option value="${i}">${esc(v.label)}</option>`).join('')}</select></label></div>
+    <div class="scroll" style="margin-top:12px"><table id="board">${Array.from({ length: l.h }, (_, y) => `<tr>${Array.from({ length: l.w }, (_, x) => `<td>${cells[y * l.w + x].map(k => k >= 10 ? `<b>${names[k]}</b>` : names[k]).join(' ')}</td>`).join('')}</tr>`).join('')}</table></div>
+    <p style="margin-top:12px">${play.past.length} steps. ${esc(play.note)}</p>
+    <div class="row">${[['U', 'Up'], ['D', 'Down'], ['L', 'Left'], ['R', 'Right']].map(([d, t]) => `<button data-d="${d}">${t}</button>`).join('')}<button id="back" ${play.past.length ? '' : 'disabled'}>Undo</button><button id="again">Restart</button><button id="next" ${play.queue ? '' : 'disabled'}>Next replay move</button></div></section>`;
+  const load = i => { play = { i, state: P.parsed[i].state, past: [], note: '' }; };
+  $('pick').onchange = e => { load(Number(e.target.value)); draw(); };
+  $('rec').onchange = e => { if (e.target.value === '') return; const v = runs[e.target.value]; load(play.i); play.queue = v.moves; play.note = 'Replaying ' + v.label + '.'; draw(); };
+  document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { play.queue = ''; move(b.dataset.d); });
+  $('back').onclick = () => { play.state = play.past.pop(); play.over = false; play.queue = ''; play.note = ''; draw(); };
+  $('again').onclick = () => { load(play.i); draw(); };
+  $('next').onclick = () => { const m = play.queue[0]; play.queue = play.queue.slice(1); move(m); };
+}
+function move(d) {
+  if (play.over) return;
+  const r = Engine.step(P.parsed[play.i], play.state, d);
+  play.past.push(play.state); play.state = r.state; play.over = r.won || !r.alive;
+  play.note = r.won ? 'Solved.' : r.alive ? '' : 'Nothing is YOU. Undo or restart.';
+  draw();
+}
+addEventListener('keydown', e => {
+  const d = { ArrowUp: 'U', ArrowDown: 'D', ArrowLeft: 'L', ArrowRight: 'R' }[e.key];
+  if (tab !== 3 || !d || /SELECT|INPUT|TEXTAREA/.test(e.target.tagName)) return;
+  e.preventDefault(); play.queue = ''; move(d);
+});
+draw();
+</script>
+</body>
+</html>
